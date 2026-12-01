@@ -1,0 +1,93 @@
+groups:
+  - name: adaptive_pricing_alerts
+    interval: 30s
+    rules:
+
+      # API Health
+      - alert: APIDown
+        expr: up{job="adaptive-pricing-backend"} == 0
+        for: 2m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "🚨 API is DOWN"
+          description: "FastAPI backend unreachable > 2m. Check: docker compose logs backend"
+
+      - alert: HighAPILatency
+        expr: |
+          histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 2.0
+        for: 5m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "⚠️ API p95 Latency > 2s"
+          description: "p95 latency is {{ $value | humanizeDuration }}"
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status_code=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 3m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "🚨 Error Rate > 5%"
+          description: "HTTP 5xx rate: {{ $value | humanizePercentage }}"
+
+      # Database
+      - alert: PostgreSQLDown
+        expr: up{job="postgres-exporter"} == 0
+        for: 2m
+        labels: { severity: critical, team: data }
+        annotations:
+          summary: "🚨 PostgreSQL is DOWN"
+
+      - alert: HighDBConnections
+        expr: db_connections_active > 18
+        for: 5m
+        labels: { severity: warning, team: data }
+        annotations:
+          summary: "⚠️ DB connections high: {{ $value }}/20"
+
+      # ML Model Quality
+      - alert: ModelMAPEDegraded
+        expr: ml_model_mape_percent{model_name="TFT"} > 1.0
+        for: 10m
+        labels: { severity: warning, team: ml }
+        annotations:
+          summary: "⚠️ TFT MAPE {{ $value }}% > 1.0% threshold"
+          description: "Consider retraining: docker compose --profile training up trainer"
+
+      - alert: ModelR2Low
+        expr: ml_model_r2_score{model_name="TFT"} < 0.80
+        for: 10m
+        labels: { severity: critical, team: ml }
+        annotations:
+          summary: "🚨 TFT R² {{ $value }} below 0.80 threshold"
+
+      # Business Metrics
+      - alert: LowFairnessScore
+        expr: pricing_fairness_score < 0.5
+        for: 5m
+        labels: { severity: warning, team: business }
+        annotations:
+          summary: "⚠️ Fairness score {{ $value }} — possible price discrimination"
+
+      - alert: PredictedDemandCrash
+        expr: pricing_predicted_demand_units < 1.0
+        for: 15m
+        labels: { severity: warning, team: business }
+        annotations:
+          summary: "⚠️ Predicted demand {{ $value }} units — consider promotion"
+
+      - alert: RedisDown
+        expr: up{job="redis-exporter"} == 0
+        for: 2m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "⚠️ Redis cache DOWN — API will use higher latency fallback"
+
+      # Kubernetes
+      - alert: PodCrashLooping
+        expr: |
+          increase(kube_pod_container_status_restarts_total{namespace="adaptive-pricing"}[15m]) > 3
+        for: 5m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "🚨 Pod {{ $labels.pod }} crash-looping"

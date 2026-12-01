@@ -1,0 +1,195 @@
+version: "3.9"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Adaptive Pricing System — Full Stack Docker Compose
+# Services: PostgreSQL · FastAPI Backend · Streamlit Frontend
+#           Prometheus · Grafana · Redis · (optional) Ollama LLM
+# ══════════════════════════════════════════════════════════════════════════════
+
+networks:
+  pricing-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  model_artifacts:
+  prometheus_data:
+  grafana_data:
+
+# ── Common env ────────────────────────────────────────────────────────────────
+x-common-env: &common-env
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: adaptive_pricing
+  DB_USER: pricing_user
+  DB_PASSWORD: pricing_pass
+  REDIS_URL: redis://redis:6379/0
+  MODEL_DIR: /app/models
+  DATA_PATH: /app/data/iPhone14_256GB_DailyDataset.csv
+  LOG_LEVEL: INFO
+  PYTHONUNBUFFERED: "1"
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: pricing-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: adaptive_pricing
+      POSTGRES_USER: pricing_user
+      POSTGRES_PASSWORD: pricing_pass
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - pricing-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pricing_user -d adaptive_pricing"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── Redis (caching + rate limiting) ────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: pricing-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - pricing-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # ── ML Training Job (runs once, then exits) ─────────────────────────────────
+  trainer:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.backend
+    container_name: pricing-trainer
+    command: python -m backend.ml.train
+    environment:
+      <<: *common-env
+      TRAIN_EPOCHS: "50"
+    volumes:
+      - model_artifacts:/app/models
+      - ./data:/app/data:ro
+    networks:
+      - pricing-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    profiles:
+      - training   # run with: docker compose --profile training up trainer
+
+  # ── FastAPI Backend ─────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.backend
+    container_name: pricing-backend
+    command: uvicorn backend.api.main:app --host 0.0.0.0 --port 8000 --reload --log-level info
+    environment:
+      <<: *common-env
+      API_BASE_URL: http://backend:8000
+    volumes:
+      - model_artifacts:/app/models
+      - ./data:/app/data:ro
+      - ./backend:/app/backend
+    ports:
+      - "8000:8000"
+    networks:
+      - pricing-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── Streamlit Frontend ──────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.frontend
+    container_name: pricing-frontend
+    command: streamlit run frontend/app.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true --browser.gatherUsageStats=false
+    environment:
+      <<: *common-env
+      API_BASE_URL: http://backend:8000
+      STREAMLIT_THEME_BASE: dark
+      STREAMLIT_THEME_PRIMARY_COLOR: "#1f6feb"
+      STREAMLIT_THEME_BACKGROUND_COLOR: "#0d1117"
+      STREAMLIT_THEME_SECONDARY_BACKGROUND_COLOR: "#161b22"
+      STREAMLIT_THEME_TEXT_COLOR: "#c9d1d9"
+    volumes:
+      - ./frontend:/app/frontend
+      - ./backend:/app/backend
+      - model_artifacts:/app/models
+      - ./data:/app/data:ro
+    ports:
+      - "8501:8501"
+    networks:
+      - pricing-net
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Prometheus ─────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: pricing-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - pricing-net
+    restart: unless-stopped
+
+  # ── Grafana ────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: pricing-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_HTTP_PORT: 3000
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - pricing-net
+    depends_on:
+      - prometheus
+    restart: unless-stopped

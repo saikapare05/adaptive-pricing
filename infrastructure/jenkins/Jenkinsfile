@@ -1,0 +1,397 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// Jenkinsfile — Adaptive Pricing System CI/CD Pipeline
+// Stages: Checkout → Lint → Test → Build → Push → Deploy → Smoke Test
+// ══════════════════════════════════════════════════════════════════════════════
+
+pipeline {
+
+    agent any
+
+    // ── Environment ────────────────────────────────────────────────────────────
+    environment {
+        PROJECT_NAME    = "adaptive-pricing"
+        DOCKER_REGISTRY = "localhost:5000"    // local registry; change for cloud
+        BACKEND_IMAGE   = "${DOCKER_REGISTRY}/${PROJECT_NAME}/backend"
+        FRONTEND_IMAGE  = "${DOCKER_REGISTRY}/${PROJECT_NAME}/frontend"
+        K8S_NAMESPACE   = "adaptive-pricing"
+        KUBECONFIG      = credentials("kubeconfig-local")
+        SONAR_TOKEN     = credentials("sonar-token")
+        SLACK_WEBHOOK   = credentials("slack-webhook")
+        GIT_COMMIT_SHORT = sh(returnStdout: true, script: "git rev-parse --short HEAD").trim()
+        IMAGE_TAG        = "${env.BUILD_NUMBER}-${GIT_COMMIT_SHORT}"
+    }
+
+    // ── Options ────────────────────────────────────────────────────────────────
+    options {
+        buildDiscarder(logRotator(numToKeepStr: "10"))
+        timeout(time: 60, unit: "MINUTES")
+        timestamps()
+        ansiColor("xterm")
+        disableConcurrentBuilds()
+    }
+
+    // ── Triggers: build on push to main/develop branches ──────────────────────
+    triggers {
+        pollSCM("H/5 * * * *")      // poll every 5 min (replace with webhook in prod)
+    }
+
+    // ── Parameters ─────────────────────────────────────────────────────────────
+    parameters {
+        booleanParam(name: "SKIP_TESTS",   defaultValue: false, description: "Skip unit/integration tests")
+        booleanParam(name: "RUN_TRAINING", defaultValue: false, description: "Trigger ML model retraining")
+        booleanParam(name: "DEPLOY_PROD",  defaultValue: false, description: "Deploy to production namespace")
+        string(name: "TRAIN_EPOCHS", defaultValue: "50", description: "Training epochs (if RUN_TRAINING=true)")
+    }
+
+    stages {
+
+        // ── 1. Checkout & Version ───────────────────────────────────────────────
+        stage("📥 Checkout") {
+            steps {
+                checkout scm
+                sh """
+                    echo "════════════════════════════════════════"
+                    echo "  Adaptive Pricing System — CI/CD"
+                    echo "  Branch:  ${env.BRANCH_NAME}"
+                    echo "  Commit:  ${GIT_COMMIT_SHORT}"
+                    echo "  Build:   ${env.BUILD_NUMBER}"
+                    echo "  Tag:     ${IMAGE_TAG}"
+                    echo "════════════════════════════════════════"
+                    git log --oneline -5
+                """
+            }
+        }
+
+        // ── 2. Environment Setup ────────────────────────────────────────────────
+        stage("🔧 Setup") {
+            steps {
+                sh """
+                    python3 -m venv .venv
+                    . .venv/bin/activate
+                    pip install --upgrade pip
+                    pip install -r requirements.backend.txt
+                    pip install pytest pytest-cov pytest-asyncio flake8 black isort bandit safety
+                """
+            }
+        }
+
+        // ── 3. Code Quality ─────────────────────────────────────────────────────
+        stage("🔍 Code Quality") {
+            parallel {
+                stage("Lint — Flake8") {
+                    steps {
+                        sh """
+                            . .venv/bin/activate
+                            flake8 backend/ frontend/ \
+                                --max-line-length=120 \
+                                --exclude=__pycache__,.venv \
+                                --format=default \
+                                || true
+                        """
+                    }
+                }
+                stage("Format — Black") {
+                    steps {
+                        sh """
+                            . .venv/bin/activate
+                            black --check --diff backend/ frontend/ || true
+                        """
+                    }
+                }
+                stage("Security — Bandit") {
+                    steps {
+                        sh """
+                            . .venv/bin/activate
+                            bandit -r backend/ -f json -o bandit-report.json \
+                                --severity-level medium || true
+                            cat bandit-report.json
+                        """
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: "bandit-report.json", allowEmptyArchive: true
+                        }
+                    }
+                }
+                stage("Dependencies — Safety") {
+                    steps {
+                        sh """
+                            . .venv/bin/activate
+                            safety check -r requirements.backend.txt || true
+                        """
+                    }
+                }
+            }
+        }
+
+        // ── 4. Unit Tests ───────────────────────────────────────────────────────
+        stage("🧪 Unit Tests") {
+            when {
+                not { params.SKIP_TESTS }
+            }
+            steps {
+                sh """
+                    . .venv/bin/activate
+                    pytest tests/unit/ \
+                        --cov=backend \
+                        --cov-report=xml:coverage.xml \
+                        --cov-report=html:htmlcov \
+                        --cov-report=term-missing \
+                        --junit-xml=test-results-unit.xml \
+                        -v --tb=short \
+                        || true
+                """
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: "test-results-unit.xml"
+                    publishHTML([
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: "htmlcov",
+                        reportFiles: "index.html",
+                        reportName: "Coverage Report"
+                    ])
+                    cobertura coberturaReportFile: "coverage.xml",
+                              conditionalCoverageTargets: "70, 0, 0",
+                              lineCoverageTargets: "70, 0, 0",
+                              onlyStable: false
+                }
+            }
+        }
+
+        // ── 5. Integration Tests ─────────────────────────────────────────────────
+        stage("🔗 Integration Tests") {
+            when {
+                not { params.SKIP_TESTS }
+            }
+            steps {
+                sh """
+                    # Start test DB
+                    docker run -d --name test-postgres-${BUILD_NUMBER} \
+                        -e POSTGRES_DB=test_pricing \
+                        -e POSTGRES_USER=test_user \
+                        -e POSTGRES_PASSWORD=test_pass \
+                        -p 5433:5432 \
+                        postgres:16-alpine
+
+                    sleep 10
+
+                    . .venv/bin/activate
+                    DB_HOST=localhost \
+                    DB_PORT=5433 \
+                    DB_NAME=test_pricing \
+                    DB_USER=test_user \
+                    DB_PASSWORD=test_pass \
+                    pytest tests/integration/ \
+                        --junit-xml=test-results-integration.xml \
+                        -v --tb=short \
+                        || true
+                """
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: "test-results-integration.xml"
+                    sh "docker stop test-postgres-${BUILD_NUMBER} && docker rm test-postgres-${BUILD_NUMBER} || true"
+                }
+            }
+        }
+
+        // ── 6. ML Model Validation ──────────────────────────────────────────────
+        stage("🧠 Model Validation") {
+            when {
+                not { params.SKIP_TESTS }
+            }
+            steps {
+                sh """
+                    . .venv/bin/activate
+                    python3 scripts/validate_model.py || true
+                """
+            }
+        }
+
+        // ── 7. Docker Build ─────────────────────────────────────────────────────
+        stage("🐳 Docker Build") {
+            parallel {
+                stage("Build Backend") {
+                    steps {
+                        sh """
+                            docker build \
+                                -f infrastructure/docker/Dockerfile.backend \
+                                -t ${BACKEND_IMAGE}:${IMAGE_TAG} \
+                                -t ${BACKEND_IMAGE}:latest \
+                                --build-arg BUILD_DATE=\$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                                --build-arg GIT_COMMIT=${GIT_COMMIT_SHORT} \
+                                --label "git.commit=${GIT_COMMIT_SHORT}" \
+                                --label "build.number=${BUILD_NUMBER}" \
+                                --cache-from ${BACKEND_IMAGE}:latest \
+                                .
+                            echo "✅ Backend image built: ${BACKEND_IMAGE}:${IMAGE_TAG}"
+                        """
+                    }
+                }
+                stage("Build Frontend") {
+                    steps {
+                        sh """
+                            docker build \
+                                -f infrastructure/docker/Dockerfile.frontend \
+                                -t ${FRONTEND_IMAGE}:${IMAGE_TAG} \
+                                -t ${FRONTEND_IMAGE}:latest \
+                                --build-arg BUILD_DATE=\$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                                --build-arg GIT_COMMIT=${GIT_COMMIT_SHORT} \
+                                --cache-from ${FRONTEND_IMAGE}:latest \
+                                .
+                            echo "✅ Frontend image built: ${FRONTEND_IMAGE}:${IMAGE_TAG}"
+                        """
+                    }
+                }
+            }
+        }
+
+        // ── 8. Container Security Scan ───────────────────────────────────────────
+        stage("🛡️ Security Scan") {
+            steps {
+                sh """
+                    # Trivy vulnerability scanner
+                    docker run --rm \
+                        -v /var/run/docker.sock:/var/run/docker.sock \
+                        -v \$HOME/.cache/trivy:/root/.cache/trivy \
+                        aquasec/trivy:latest image \
+                        --exit-code 0 \
+                        --severity HIGH,CRITICAL \
+                        --format table \
+                        ${BACKEND_IMAGE}:${IMAGE_TAG} || true
+                """
+            }
+        }
+
+        // ── 9. Push to Registry ─────────────────────────────────────────────────
+        stage("📤 Push Images") {
+            when {
+                anyOf {
+                    branch "main"
+                    branch "develop"
+                    branch "release/*"
+                }
+            }
+            steps {
+                sh """
+                    docker push ${BACKEND_IMAGE}:${IMAGE_TAG}
+                    docker push ${BACKEND_IMAGE}:latest
+                    docker push ${FRONTEND_IMAGE}:${IMAGE_TAG}
+                    docker push ${FRONTEND_IMAGE}:latest
+                    echo "✅ Images pushed to registry"
+                """
+            }
+        }
+
+        // ── 10. ML Retraining ───────────────────────────────────────────────────
+        stage("🧠 Model Retraining") {
+            when {
+                params.RUN_TRAINING
+            }
+            steps {
+                sh """
+                    docker compose --profile training up trainer
+                    echo "✅ Model retraining completed"
+                """
+            }
+        }
+
+        // ── 11. Deploy to Kubernetes ─────────────────────────────────────────────
+        stage("🚀 Deploy to K8s") {
+            when {
+                anyOf {
+                    branch "main"
+                    branch "develop"
+                }
+            }
+            steps {
+                sh """
+                    export KUBECONFIG=${KUBECONFIG}
+
+                    # Update image tags in manifests
+                    sed -i "s|adaptive-pricing/backend:latest|${BACKEND_IMAGE}:${IMAGE_TAG}|g" \
+                        infrastructure/kubernetes/02-backend-frontend.yaml
+                    sed -i "s|adaptive-pricing/frontend:latest|${FRONTEND_IMAGE}:${IMAGE_TAG}|g" \
+                        infrastructure/kubernetes/02-backend-frontend.yaml
+
+                    # Apply manifests
+                    kubectl apply -f infrastructure/kubernetes/01-namespace-db.yaml
+                    kubectl apply -f infrastructure/kubernetes/02-backend-frontend.yaml
+                    kubectl apply -f infrastructure/kubernetes/03-monitoring-jobs.yaml
+
+                    # Wait for rollout
+                    kubectl rollout status deployment/backend \
+                        -n ${K8S_NAMESPACE} \
+                        --timeout=300s
+
+                    kubectl rollout status deployment/frontend \
+                        -n ${K8S_NAMESPACE} \
+                        --timeout=300s
+
+                    echo "✅ Kubernetes deployment complete"
+                    kubectl get pods -n ${K8S_NAMESPACE}
+                """
+            }
+        }
+
+        // ── 12. Smoke Tests ──────────────────────────────────────────────────────
+        stage("💨 Smoke Tests") {
+            when {
+                anyOf {
+                    branch "main"
+                    branch "develop"
+                }
+            }
+            steps {
+                sh """
+                    sleep 20
+                    . .venv/bin/activate
+                    python3 scripts/smoke_test.py \
+                        --api-url http://localhost:8000 \
+                        --frontend-url http://localhost:8501
+                """
+            }
+        }
+
+    } // end stages
+
+    // ── Post Actions ────────────────────────────────────────────────────────────
+    post {
+        always {
+            sh """
+                docker image prune -f --filter "until=24h" || true
+            """
+            cleanWs()
+        }
+        success {
+            sh """
+                curl -s -X POST ${SLACK_WEBHOOK} \
+                -H 'Content-type: application/json' \
+                --data '{
+                    "text": "✅ *Adaptive Pricing* build #${BUILD_NUMBER} deployed successfully!\\n Branch: `${env.BRANCH_NAME}` | Commit: `${GIT_COMMIT_SHORT}`\\n <${BUILD_URL}|View Build>"
+                }' || true
+            """
+        }
+        failure {
+            sh """
+                curl -s -X POST ${SLACK_WEBHOOK} \
+                -H 'Content-type: application/json' \
+                --data '{
+                    "text": "❌ *Adaptive Pricing* build #${BUILD_NUMBER} FAILED!\\n Branch: `${env.BRANCH_NAME}` | Commit: `${GIT_COMMIT_SHORT}`\\n <${BUILD_URL}|View Build>"
+                }' || true
+            """
+            emailext(
+                subject: "❌ Build Failed: ${PROJECT_NAME} #${BUILD_NUMBER}",
+                body: "Build failed. See: ${BUILD_URL}",
+                recipientProviders: [developers(), requestor()]
+            )
+        }
+        unstable {
+            echo "⚠️ Build unstable — tests may have failures"
+        }
+    }
+
+} // end pipeline

@@ -1,0 +1,19 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# Grafana Dashboard Provisioning
+# ══════════════════════════════════════════════════════════════════════════════
+
+apiVersion: 1
+
+providers:
+  - name: adaptive-pricing-dashboards
+    orgId: 1
+    folder: "Adaptive Pricing"
+    folderUid: adaptive-pricing
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false

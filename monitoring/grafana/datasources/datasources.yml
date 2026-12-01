@@ -1,0 +1,31 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# Grafana Datasource Provisioning — Adaptive Pricing System
+# Auto-provisions Prometheus as the default datasource on startup
+# ══════════════════════════════════════════════════════════════════════════════
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      timeInterval: "15s"
+      queryTimeout: "60s"
+      httpMethod: POST
+
+  - name: PostgreSQL
+    type: postgres
+    url: postgres:5432
+    database: adaptive_pricing
+    user: pricing_user
+    secureJsonData:
+      password: pricing_pass
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+    editable: true

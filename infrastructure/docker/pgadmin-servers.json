@@ -1,0 +1,14 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Adaptive Pricing DB",
+      "Group": "Servers",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "adaptive_pricing",
+      "Username": "pricing_user",
+      "SSLMode": "disable",
+      "PassFile": "/pgpassfile"
+    }
+  }
+}

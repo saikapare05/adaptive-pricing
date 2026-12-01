@@ -1,0 +1,106 @@
+version: "3.9"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# docker-compose.override.yml — Local Development Overrides
+# This file is automatically merged with docker-compose.yml by Docker Compose.
+# Adds: hot-reload, debug ports, relaxed health checks, local volume mounts.
+# ══════════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ── Backend: hot-reload with --reload flag ─────────────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.backend
+      target: builder          # Use builder stage for dev (has all tools)
+    command: >
+      uvicorn backend.api.main:app
+        --host 0.0.0.0
+        --port 8000
+        --reload
+        --reload-dir backend
+        --log-level debug
+    volumes:
+      - ./backend:/app/backend      # Live code mount for hot-reload
+      - ./data:/app/data:ro
+      - model_artifacts:/app/models
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      LOG_LEVEL: DEBUG
+    healthcheck:
+      interval: 10s               # Faster health checks in dev
+      start_period: 15s
+
+  # ── Frontend: hot-reload ───────────────────────────────────────────────────
+  frontend:
+    volumes:
+      - ./frontend:/app/frontend    # Live code mount
+      - ./backend:/app/backend      # Share backend modules
+      - ./data:/app/data:ro
+      - model_artifacts:/app/models
+    environment:
+      STREAMLIT_SERVER_RUNONSAVE: "true"
+      STREAMLIT_SERVER_FILEWATCHERTYPE: "auto"
+      LOG_LEVEL: DEBUG
+    healthcheck:
+      interval: 10s
+      start_period: 15s
+
+  # ── PostgreSQL: expose port and add pgAdmin ────────────────────────────────
+  postgres:
+    ports:
+      - "5432:5432"                 # Expose for local DB tools (DBeaver, pgAdmin)
+
+  # ── pgAdmin (local dev only) ───────────────────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:8
+    container_name: pricing-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@pricing.local
+      PGADMIN_DEFAULT_PASSWORD: admin123
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    ports:
+      - "5050:80"
+    networks:
+      - pricing-net
+    volumes:
+      - ./infrastructure/docker/pgadmin-servers.json:/pgadmin4/servers.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      - dev-tools
+
+  # ── Redis: expose port ────────────────────────────────────────────────────
+  redis:
+    ports:
+      - "6379:6379"                 # Expose for local Redis clients
+
+  # ── Redis Commander (local dev only) ───────────────────────────────────────
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: pricing-redis-ui
+    environment:
+      REDIS_HOSTS: local:redis:6379
+    ports:
+      - "8081:8081"
+    networks:
+      - pricing-net
+    depends_on:
+      - redis
+    profiles:
+      - dev-tools
+
+  # ── Mailhog (local SMTP for email alerts) ──────────────────────────────────
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: pricing-mailhog
+    ports:
+      - "1025:1025"               # SMTP
+      - "8025:8025"               # Web UI
+    networks:
+      - pricing-net
+    profiles:
+      - dev-tools
